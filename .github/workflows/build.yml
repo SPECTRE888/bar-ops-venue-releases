@@ -51,49 +51,69 @@ jobs:
     - name: Install dependencies
       run: npm ci
 
-    - name: Clean existing release
-      continue-on-error: true
-      run: gh release delete "$TAG" --yes --cleanup-tag --repo SPECTRE888/bar-ops-venue-releases
+    # Certificats Developer ID (Application + Installer) dans un trousseau temporaire, clé de notarisation hors du dépôt
+    - name: Import Apple certificates
       env:
-        GH_TOKEN: ${{ github.token }}
+        MAC_CERTS_P12: ${{ secrets.MAC_CERTS_P12 }}
+        MAC_CERTS_PASSWORD: ${{ secrets.MAC_CERTS_PASSWORD }}
+        APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+      run: |
+        set -euo pipefail
+        [ -n "$MAC_CERTS_P12" ] && [ -n "$MAC_CERTS_PASSWORD" ] && [ -n "$APPLE_API_KEY_P8" ] || { echo "❌ Secrets Apple manquants"; exit 1; }
+        umask 077
+        KC="$RUNNER_TEMP/signing.keychain-db"; KP=$(uuidgen)
+        printf '%s' "$MAC_CERTS_P12" | base64 --decode > "$RUNNER_TEMP/certs.p12"
+        printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+        security create-keychain -p "$KP" "$KC"
+        security set-keychain-settings -lut 21600 "$KC"
+        security unlock-keychain -p "$KP" "$KC"
+        security import "$RUNNER_TEMP/certs.p12" -P "$MAC_CERTS_PASSWORD" -k "$KC" -T /usr/bin/codesign -T /usr/bin/pkgbuild -T /usr/bin/productsign
+        rm -f "$RUNNER_TEMP/certs.p12"
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KP" "$KC" >/dev/null
+        security list-keychains -d user -s "$KC" login.keychain-db
+        security find-identity -v "$KC" | grep "Developer ID Application"
+        security find-identity -v "$KC" | grep "Developer ID Installer"
 
-    - name: Build Electron app
+    - name: Build, sign & notarize app
       run: npx electron-builder --mac --arm64 --publish=never
       env:
-        CSC_IDENTITY_AUTO_DISCOVERY: false
+        APPLE_API_KEY: ${{ runner.temp }}/notary.p8
+        APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+        APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
 
     - name: List dist output
       run: ls -lh dist/ || true
 
-    - name: Build PKG installer
+    - name: Build PKG, notarize & verify everything
+      run: scripts/finish-mac-release.sh "$VERSION"
+      env:
+        APPLE_API_KEY: ${{ runner.temp }}/notary.p8
+        APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+        APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+    - name: Remove Apple secrets
+      if: always()
       run: |
-        APP_PATH="dist/mac-arm64/Bar Ops Venue.app"
-
-        # Signer l'app en ad-hoc avant packaging
-        codesign --force --deep --sign - --timestamp=none "$APP_PATH"
-
-        # Créer le PKG (nom sans espace)
-        pkgbuild \
-          --root "dist/mac-arm64" \
-          --install-location "/Applications" \
-          --scripts "scripts/pkg" \
-          --identifier "com.barops.venue" \
-          --version "$VERSION" \
-          "dist/BarOpsVenue-${VERSION}-Installer.pkg"
-
-        echo "✅ PKG créé: dist/BarOpsVenue-${VERSION}-Installer.pkg"
+        rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/certs.p12"
+        security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
 
     - name: Sign update ZIP
       run: node scripts/sign-update.js "dist/BarOpsVenue-${VERSION}-arm64-mac.zip"
       env:
         UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
 
+    - name: Clean existing release
+      continue-on-error: true
+      run: gh release delete "$TAG" --yes --cleanup-tag --repo SPECTRE888/bar-ops-venue-releases
+      env:
+        GH_TOKEN: ${{ github.token }}
+
     - name: Create release & upload assets
       run: |
         echo "=== dist/ contents ==="
         ls -lh dist/
 
-        # Le ZIP et sa signature sont obligatoires : sans eux, l'auto-updater refuse la mise à jour
+        # Tous les fichiers sont déjà contrôlés ; le ZIP et sa signature sont obligatoires : sans eux, l'auto-updater refuse la mise à jour
         for f in "dist/BarOpsVenue-${VERSION}-arm64-mac.zip" "dist/BarOpsVenue-${VERSION}-arm64-mac.zip.sig"; do
           [ -f "$f" ] || { echo "❌ Missing (obligatoire): $f"; exit 1; }
         done
@@ -104,10 +124,7 @@ jobs:
           "dist/BarOpsVenue-${VERSION}-Installer.pkg" \
           "dist/BarOpsVenue-${VERSION}-arm64-mac.zip" \
           "dist/BarOpsVenue-${VERSION}-arm64-mac.zip.sig" \
-          "dist/BarOpsVenue-${VERSION}-arm64-mac.zip.blockmap" \
-          "dist/BarOpsVenue-${VERSION}-arm64-mac.dmg" \
-          "dist/BarOpsVenue-${VERSION}-arm64-mac.dmg.blockmap" \
-          "dist/latest-mac.yml"
+          "dist/BarOpsVenue-${VERSION}-arm64-mac.dmg"
         do
           if [ -f "$f" ]; then
             FILES+=("$f")
