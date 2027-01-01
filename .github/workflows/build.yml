@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: build
@@ -26,6 +27,13 @@ env:
   TAG: ${{ github.event.client_payload.tag || inputs.tag }}
 
 jobs:
+  # Installeur Windows construit et testé en parallèle ; la release ne sort que si Mac ET Windows sont bons
+  windows:
+    uses: ./.github/workflows/windows.yml
+    with:
+      ref: ${{ github.event.client_payload.tag || inputs.tag }}
+    secrets: inherit
+
   build:
     runs-on: macos-latest
 
@@ -102,6 +110,20 @@ jobs:
       env:
         UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
 
+    # Attend le build Windows (lancé en même temps) puis récupère l'installeur et sa signature
+    - name: Get Windows installer
+      run: |
+        for i in $(seq 1 60); do
+          C=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" -q '.jobs[] | select(.name | startswith("windows")) | .conclusion // ""')
+          [ "$C" = success ] && break
+          [ -n "$C" ] && { echo "❌ Build Windows : $C"; exit 1; }
+          sleep 20
+        done
+        [ "$C" = success ] || { echo "❌ Build Windows trop long"; exit 1; }
+        gh run download "$GITHUB_RUN_ID" -n windows -D dist -R "$GITHUB_REPOSITORY"
+      env:
+        GH_TOKEN: ${{ github.token }}
+
     - name: Clean existing release
       continue-on-error: true
       run: gh release delete "$TAG" --yes --cleanup-tag --repo SPECTRE888/bar-ops-venue-releases
@@ -114,7 +136,7 @@ jobs:
         ls -lh dist/
 
         # Tous les fichiers sont déjà contrôlés ; le ZIP et sa signature sont obligatoires : sans eux, l'auto-updater refuse la mise à jour
-        for f in "dist/BarOpsVenue-${VERSION}-arm64-mac.zip" "dist/BarOpsVenue-${VERSION}-arm64-mac.zip.sig"; do
+        for f in "dist/BarOpsVenue-${VERSION}-arm64-mac.zip" "dist/BarOpsVenue-${VERSION}-arm64-mac.zip.sig" "dist/BarOpsVenue-${VERSION}-Installer.pkg" "dist/BarOpsVenue-${VERSION}-Setup.exe" "dist/BarOpsVenue-${VERSION}-Setup.exe.sig"; do
           [ -f "$f" ] || { echo "❌ Missing (obligatoire): $f"; exit 1; }
         done
 
@@ -124,7 +146,9 @@ jobs:
           "dist/BarOpsVenue-${VERSION}-Installer.pkg" \
           "dist/BarOpsVenue-${VERSION}-arm64-mac.zip" \
           "dist/BarOpsVenue-${VERSION}-arm64-mac.zip.sig" \
-          "dist/BarOpsVenue-${VERSION}-arm64-mac.dmg"
+          "dist/BarOpsVenue-${VERSION}-arm64-mac.dmg" \
+          "dist/BarOpsVenue-${VERSION}-Setup.exe" \
+          "dist/BarOpsVenue-${VERSION}-Setup.exe.sig"
         do
           if [ -f "$f" ]; then
             FILES+=("$f")
