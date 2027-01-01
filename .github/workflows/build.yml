@@ -59,6 +59,10 @@ jobs:
     - name: Install dependencies
       run: npm ci
 
+    # Tous les tests du dépôt (scripts/test.js) : un échec arrête tout, la release ne sort pas. --if-present : anciens tags sans tests
+    - name: Tests
+      run: npm test --if-present
+
     # Certificats Developer ID (Application + Installer) dans un trousseau temporaire, clé de notarisation hors du dépôt
     - name: Import Apple certificates
       env:
