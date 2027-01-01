@@ -1,0 +1,66 @@
+name: Build Windows
+
+# Installeur Windows : construit, signé (clé de mise à jour) et testé pour de vrai sur une machine Windows.
+# Appelé par build.yml à chaque tag. Essai sans publier : gh workflow run windows.yml -f ref=<branche ou tag>
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branche ou tag du code à construire (rien n est publié)'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - name: Checkout (privé)
+      uses: actions/checkout@v4
+      with:
+        repository: SPECTRE888/bar-ops-venue
+        ref: ${{ inputs.ref }}
+        ssh-key: ${{ secrets.BAR_OPS_DEPLOY_KEY }}
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Install dependencies
+      run: npm ci
+      env:
+        PUPPETEER_SKIP_DOWNLOAD: 'true'
+    - name: Build installer
+      run: npx electron-builder --win --x64 --publish=never
+    - name: Sign update
+      shell: bash
+      run: node scripts/sign-update.js dist/BarOpsVenue-*-Setup.exe
+      env:
+        UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+    - name: Install, open & update for real
+      timeout-minutes: 10
+      run: |
+        $v = (Get-Content package.json -Raw | ConvertFrom-Json).version
+        ./scripts/smoke-win.ps1 "dist/BarOpsVenue-$v-Setup.exe" $v
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: smoke
+        path: smoke.png
+        if-no-files-found: ignore
+    - uses: actions/upload-artifact@v4
+      with:
+        name: windows
+        path: |
+          dist/BarOpsVenue-*-Setup.exe
+          dist/BarOpsVenue-*-Setup.exe.sig
+        if-no-files-found: error
